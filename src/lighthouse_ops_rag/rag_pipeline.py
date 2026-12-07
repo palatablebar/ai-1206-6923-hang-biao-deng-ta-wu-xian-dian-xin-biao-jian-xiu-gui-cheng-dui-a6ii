@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict
+from dataclasses import asdict, replace
 import json
 import os
 from pathlib import Path
@@ -18,6 +18,12 @@ from lighthouse_ops_rag.beacon_clause_fuser import (
 from lighthouse_ops_rag.beacon_dialog_lexer import (
     BeaconDialogLexerService,
     RawDialogTurn,
+)
+from lighthouse_ops_rag.checklist_receipt import (
+    ChecklistReceiptService,
+    IdentifierRedactor,
+    json_contains_identifier,
+    redact_deep,
 )
 from lighthouse_ops_rag.marine_edition_vault import (
     EditionMutationReceipt,
@@ -40,6 +46,7 @@ from lighthouse_ops_rag.sea_acl_pruner import (
     NavaidClauseRecord,
     SeaAclPrunerService,
 )
+from lighthouse_ops_rag.wal_vault import utc_now_iso
 
 
 def _repo_root() -> Path:
@@ -50,6 +57,26 @@ def load_json_file(path: str | Path) -> dict[str, Any]:
     """Load UTF-8 JSON file from disk."""
     with open(path, "r", encoding="utf-8") as handle:
         return json.load(handle)
+
+
+def merge_clause_records(
+    seed_clauses: Sequence[NavaidClauseRecord],
+    updates: Sequence[NavaidClauseRecord] = (),
+) -> list[NavaidClauseRecord]:
+    """Merge seed corpus records with upstream revision updates keyed by doc_id.
+
+    An update carrying the same ``doc_id`` (e.g. a refreshed revision link or a
+    status flip to ``SUPERSEDED``) overrides the seed record in place while
+    preserving first-seen ordering.  This lets an upstream revision-relation
+    update invalidate an old edition within the same query invocation.
+    """
+    order: list[str] = []
+    by_doc: dict[str, NavaidClauseRecord] = {}
+    for clause in [*seed_clauses, *updates]:
+        if clause.doc_id not in by_doc:
+            order.append(clause.doc_id)
+        by_doc[clause.doc_id] = clause
+    return [by_doc[doc_id] for doc_id in order]
 
 
 class LighthouseOpsRagPipeline:
@@ -85,12 +112,15 @@ class LighthouseOpsRagPipeline:
 
         ret_cfg = self.policy.get("retrieval", {})
         grd_cfg = self.policy.get("grounding", {})
+        iss_cfg = self.policy.get("issuance", {})
 
         self.dialog_lexer = BeaconDialogLexerService()
         self.acl_pruner = SeaAclPrunerService(
             clearance_hierarchy=self.policy.get("clearance_hierarchy")
         )
-        self.rev_resolver = NavaidRevResolverService()
+        self.rev_resolver = NavaidRevResolverService(
+            clearance_hierarchy=self.policy.get("clearance_hierarchy")
+        )
         self.clause_fuser = BeaconClauseFuserService(
             bm25_k1=float(ret_cfg.get("bm25_k1", 1.45)),
             bm25_b=float(ret_cfg.get("bm25_b", 0.72)),
@@ -108,6 +138,11 @@ class LighthouseOpsRagPipeline:
             domain_terms=self.policy.get("domain_keywords"),
         )
         self.cite_ledger = BeaconCiteLedgerService(self.db_path)
+        self.receipt_service = ChecklistReceiptService(
+            min_query_coverage=float(iss_cfg.get("min_query_lexical_coverage", 0.20)),
+            trace_min_coverage=float(iss_cfg.get("trace_min_coverage", 0.25)),
+            trace_max_entries=int(iss_cfg.get("trace_max_entries", 5)),
+        )
         self.edition_vault = MarineEditionVaultService(
             db_path=self.db_path,
             initial_policy=self.policy,
@@ -138,14 +173,20 @@ class LighthouseOpsRagPipeline:
         final_turn = lexed_turns[-1]
         active_snap = self.edition_vault.get_active_state()
 
-        all_clauses = list(self.clauses) + list(extra_clauses)
+        # Upstream revision-relation updates arrive as extra records keyed by
+        # doc_id and override seed records so a freshly invalidated old edition
+        # is treated consistently in ACL, revision, and recall stages.
+        all_clauses = merge_clause_records(self.clauses, extra_clauses)
         acl_report = self.acl_pruner.prune_before_retrieval(
             clauses=all_clauses,
             inspector=inspector,
             config_hash=active_snap.config_hash,
         )
 
-        # Build revision graph nodes from authorized clauses plus global revoked registry
+        # Build the revision graph from the FULL merged catalog (not only the
+        # ACL-authorized slice).  Otherwise a cycle spanning classification
+        # levels could hide its restricted partner from a low-clearance viewer
+        # and leave the visible low-tier cycle node effective and citable.
         rev_nodes = [
             RevisionNode(
                 doc_id=c.doc_id,
@@ -153,8 +194,10 @@ class LighthouseOpsRagPipeline:
                 edition_version=c.edition_version,
                 supersedes=c.supersedes,
                 superseded_by=c.superseded_by,
+                required_tier=c.required_tier,
+                sea_zone=c.sea_zone,
             )
-            for c in acl_report.authorized_clauses
+            for c in all_clauses
         ]
         rev_result = self.rev_resolver.resolve_lineage(
             nodes=rev_nodes,
@@ -214,6 +257,46 @@ class LighthouseOpsRagPipeline:
         revoked_cite_count = len(set(grounding.cited_doc_ids) & all_revoked_ids)
         ledger_entry_id = entry_id or f"CHK-{uuid.uuid4().hex[:12]}"
         sea_zone = ",".join(inspector.allowed_sea_zones)
+        receipt_id = f"RCP-{ledger_entry_id.removeprefix('CHK-')}"
+
+        # Build the viewer-specific issuance receipt before persisting the ledger
+        # entry so the audit payload records the retain/withhold decision and the
+        # explicit regulation/procedure status.
+        receipt = self.receipt_service.build_receipt(
+            receipt_id=receipt_id,
+            session_id=session_id,
+            inspector=inspector,
+            query_text=final_turn.resolved_query,
+            acl_report=acl_report,
+            rev_result=rev_result,
+            fusion=fusion,
+            grounding=grounding,
+            catalog=all_clauses,
+            edition={
+                "active_version": active_snap.active_version,
+                "active_edition_id": active_snap.active_edition_id,
+                "config_hash": active_snap.config_hash,
+            },
+            candidate_sentences=candidate_sentences,
+            global_revoked_ids=active_snap.revoked_doc_ids,
+            issued_at_utc=utc_now_iso(),
+        )
+        receipt_summary = {
+            "receipt_id": receipt.receipt_id,
+            "issuance_decision": receipt.decision,
+            "procedure_status": receipt.procedure_status,
+            "complete": receipt.complete,
+            "total_items": receipt.total_items,
+            "verified_items": receipt.verified_items,
+            "unverified_items": receipt.unverified_items,
+            "coverage_ratio": receipt.coverage_ratio,
+            "query_lexical_coverage": receipt.query_lexical_coverage,
+            "reason_codes": list(receipt.reason_codes),
+            "denied_identifier_count": receipt.isolation.denied_identifier_count,
+            "redacted_occurrence_count": receipt.isolation.redacted_occurrence_count,
+            "leak_check_passed": receipt.isolation.leak_check_passed,
+        }
+
         ledger_record = self.cite_ledger.append_entry(
             entry_id=ledger_entry_id,
             inspector_id=inspector.inspector_id,
@@ -227,9 +310,22 @@ class LighthouseOpsRagPipeline:
                 "edition_version": active_snap.active_version,
                 "grounding_ratio": grounding.grounding_ratio,
                 "free_energy": grounding.ood_diagnostics.free_energy,
+                "receipt": receipt_summary,
             },
             config_hash=active_snap.config_hash,
         )
+
+        receipt = replace(
+            receipt,
+            ledger={
+                "entry_id": ledger_record.entry_id,
+                "seq_id": ledger_record.seq_id,
+                "entry_hash": ledger_record.entry_hash,
+                "prev_hash": ledger_record.prev_hash,
+                "revoked_cite_count": ledger_record.revoked_cite_count,
+            },
+        )
+        receipt_dict = receipt.to_dict()
 
         return {
             "edition": {
@@ -288,7 +384,92 @@ class LighthouseOpsRagPipeline:
                 "prev_hash": ledger_record.prev_hash,
                 "revoked_cite_count": ledger_record.revoked_cite_count,
             },
+            # Viewer-specific, permission-isolated issuance receipt.  The
+            # diagnostic sections above retain full-fidelity internal data for
+            # auditors/direct callers; callers facing a low-clearance inspector
+            # should use ``receipt`` (or ``caller_view`` over the whole result).
+            "receipt": receipt_dict,
+            "checklist_receipt": receipt_dict,
+            "checklist": receipt_dict,
+            # Top-level verdict mirrors for direct consumers.
+            "decision": receipt_dict["decision"],
+            "issuance_decision": receipt_dict["decision"],
+            "procedure_status": receipt_dict["procedure_status"],
+            "regulation_status": receipt_dict["regulation_status"],
+            "issuance": receipt_dict["issuance"],
         }
+
+    def issue_checklist_receipt(
+        self,
+        session_id: str,
+        turns: Sequence[RawDialogTurn],
+        inspector: InspectorContext,
+        extra_clauses: Sequence[NavaidClauseRecord] = (),
+        candidate_sentences: Sequence[str] | None = None,
+        query_signal_profile: Sequence[float] | None = None,
+        top_k: int | None = None,
+        entry_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Run the full pipeline and return only the permission-isolated receipt."""
+        result = self.run_inspection_query(
+            session_id=session_id,
+            turns=turns,
+            inspector=inspector,
+            extra_clauses=extra_clauses,
+            candidate_sentences=candidate_sentences,
+            query_signal_profile=query_signal_profile,
+            top_k=top_k,
+            entry_id=entry_id,
+        )
+        return result["receipt"]
+
+    # Descriptive aliases matching the task vocabulary ("生成核对单回执").
+    generate_checklist_receipt = issue_checklist_receipt
+    build_checklist_receipt = issue_checklist_receipt
+    create_checklist_receipt = issue_checklist_receipt
+    run_checklist_issuance = issue_checklist_receipt
+
+    def viewer_denied_doc_ids(
+        self,
+        inspector: InspectorContext,
+        extra_clauses: Sequence[NavaidClauseRecord] = (),
+    ) -> list[str]:
+        """Return catalog doc ids the inspector's ACL does not authorize."""
+        catalog = merge_clause_records(self.clauses, extra_clauses)
+        return [
+            clause.doc_id
+            for clause in catalog
+            if not self.acl_pruner.is_acl_authorized(clause, inspector)
+        ]
+
+    def caller_view(
+        self,
+        result: Mapping[str, Any],
+        inspector: InspectorContext,
+        extra_clauses: Sequence[NavaidClauseRecord] = (),
+    ) -> dict[str, Any]:
+        """Project a full pipeline result into a permission-isolated caller view.
+
+        Every identifier of a document the viewer is not cleared for is
+        recursively masked, so a low-privilege receipt/response cannot expose
+        restricted notice numbers even inside diagnostic lists or echoed
+        candidate sentences.
+        """
+        denied_ids = self.viewer_denied_doc_ids(inspector, extra_clauses)
+        redactor = IdentifierRedactor(denied_ids)
+        view = redact_deep(dict(result), redactor)
+        # Only counts/mask metadata may be added here — never the raw denied
+        # identifiers, which would defeat the receipt-side isolation.
+        view["viewer_permission_isolation"] = {
+            "viewer_clearance_tier": inspector.clearance_tier,
+            "denied_identifier_count": len(denied_ids),
+            "redacted_occurrence_count": redactor.occurrences,
+            "redaction_mask": "[受限编号已隔离]",
+            "leak_check_passed": not any(
+                json_contains_identifier(view, doc_id) for doc_id in denied_ids
+            ),
+        }
+        return view
 
     def publish_edition(
         self,

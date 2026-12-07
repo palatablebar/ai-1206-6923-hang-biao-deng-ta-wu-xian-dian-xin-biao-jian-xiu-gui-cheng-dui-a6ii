@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import hashlib
-from typing import Iterable, Sequence
+from typing import Iterable, Mapping, Sequence
 
 from .contracts import (
     CycleDiagnostic,
@@ -11,14 +11,31 @@ from .contracts import (
     RevisionResolutionResult,
 )
 
+DEFAULT_CLEARANCE_HIERARCHY: dict[str, int] = {
+    "PUBLIC_COASTAL": 1,
+    "REGIONAL_CREW": 2,
+    "SENIOR_INSPECTOR": 3,
+    "RESTRICTED_COMMAND": 4,
+}
+
 
 class NavaidRevResolverService:
     """Resolves active navaid regulations via Tarjan SCC cycle isolation and revocation filtering."""
 
-    def __init__(self, initial_config_hash: str = "seed-v1") -> None:
+    def __init__(
+        self,
+        initial_config_hash: str = "seed-v1",
+        clearance_hierarchy: Mapping[str, int] | None = None,
+    ) -> None:
         self._active_config_hash = initial_config_hash
         self._lineage_cache: dict[tuple[str, str], RevisionResolutionResult] = {}
         self._invalidation_count = 0
+        self._clearance = dict(clearance_hierarchy or DEFAULT_CLEARANCE_HIERARCHY)
+
+    def _tier_rank(self, tier: str | None) -> int:
+        if not tier:
+            return 0
+        return self._clearance.get(tier, 0)
 
     @property
     def active_config_hash(self) -> str:
@@ -172,7 +189,8 @@ class NavaidRevResolverService:
         self, nodes: Sequence[RevisionNode], revoked_overrides: set[str]
     ) -> str:
         part_nodes = "|".join(
-            f"{n.doc_id}:{n.status}:{n.edition_version}:{','.join(n.supersedes)}:{n.superseded_by}"
+            f"{n.doc_id}:{n.status}:{n.edition_version}:{','.join(n.supersedes)}:{n.superseded_by}:"
+            f"{n.required_tier or ''}:{n.sea_zone or ''}"
             for n in sorted(nodes, key=lambda item: item.doc_id)
         )
         part_rev = ",".join(sorted(revoked_overrides))
@@ -213,10 +231,32 @@ class NavaidRevResolverService:
             is_self_loop = len(comp) == 1 and comp[0] in adj.get(comp[0], ())
             if len(comp) > 1 or is_self_loop:
                 quarantined_cycles.update(comp)
+                member_tiers = tuple(
+                    sorted(
+                        {
+                            node_map[m].required_tier
+                            for m in comp
+                            if m in node_map and node_map[m].required_tier
+                        },
+                        key=self._tier_rank,
+                    )
+                )
+                member_zones = tuple(
+                    sorted(
+                        {
+                            node_map[m].sea_zone
+                            for m in comp
+                            if m in node_map and node_map[m].sea_zone
+                        }
+                    )
+                )
                 cycle_diagnostics.append(
                     CycleDiagnostic(
                         cycle_nodes=tuple(comp),
                         edge_path=self._extract_cycle_path(comp, adj),
+                        cross_classification=len(member_tiers) > 1,
+                        classification_tiers=member_tiers,
+                        cycle_sea_zones=member_zones,
                     )
                 )
 

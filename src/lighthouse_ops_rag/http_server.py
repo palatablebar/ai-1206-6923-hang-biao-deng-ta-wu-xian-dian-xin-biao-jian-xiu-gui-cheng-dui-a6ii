@@ -26,6 +26,7 @@ ROUTES_MANIFEST: tuple[dict[str, str], ...] = (
     {"method": "POST", "path": "/api/rag/retrieve", "summary": "BM25 + telemetry cosine scale-invariant RRF retrieval"},
     {"method": "POST", "path": "/api/rag/ground", "summary": "Sentence-level grounding and Helmholtz OOD abstention"},
     {"method": "POST", "path": "/api/rag/query", "summary": "Full pre-pruned RAG checklist generation and ledger audit"},
+    {"method": "POST", "path": "/api/checklist/issue", "summary": "Permission-isolated checklist receipt with retain/withhold decision and procedure status"},
     {"method": "POST", "path": "/api/editions/publish", "summary": "Optimistic-lock edition publish with cache broadcast"},
     {"method": "POST", "path": "/api/editions/revoke", "summary": "Notice revocation with downstream cache invalidation"},
     {"method": "POST", "path": "/api/editions/rollback", "summary": "Rollback regulation edition to historical version"},
@@ -125,6 +126,30 @@ def _parse_inspector(payload: dict[str, Any]) -> InspectorContext:
         clearance_tier=str(payload.get("clearance_tier", "PUBLIC_COASTAL")),
         query_utc=str(payload.get("query_utc", "2026-08-15T12:00:00Z")),
     )
+
+
+def _parse_query_payload(
+    body: dict[str, Any],
+) -> tuple[str, list[RawDialogTurn], InspectorContext, list[NavaidClauseRecord], dict[str, Any]]:
+    """Parse the shared /api/rag/query and /api/checklist/issue request shape."""
+    inspector = _parse_inspector(body.get("inspector", {}))
+    turns = [
+        RawDialogTurn(
+            turn_id=str(t.get("turn_id", f"T{idx + 1}")),
+            speaker=str(t.get("speaker", "inspector")),
+            text=str(t["text"]),
+            timestamp_utc=str(t.get("timestamp_utc", "")),
+        )
+        for idx, t in enumerate(body.get("turns", []))
+    ]
+    extra = [NavaidClauseRecord.from_dict(c) for c in body.get("extra_clauses", [])]
+    options = {
+        "candidate_sentences": body.get("candidate_sentences"),
+        "query_signal_profile": body.get("query_signal_profile"),
+        "top_k": body.get("top_k"),
+        "entry_id": body.get("entry_id"),
+    }
+    return str(body.get("session_id", "API-QUERY")), turns, inspector, extra, options
 
 
 def _dispatch_post(
@@ -240,27 +265,35 @@ def _dispatch_post(
         return HTTPStatus.OK, asdict(report)
 
     if path == "/api/rag/query":
-        inspector = _parse_inspector(body.get("inspector", {}))
-        turns = [
-            RawDialogTurn(
-                turn_id=str(t.get("turn_id", f"T{idx + 1}")),
-                speaker=str(t.get("speaker", "inspector")),
-                text=str(t["text"]),
-                timestamp_utc=str(t.get("timestamp_utc", "")),
-            )
-            for idx, t in enumerate(body.get("turns", []))
-        ]
-        extra = [NavaidClauseRecord.from_dict(c) for c in body.get("extra_clauses", [])]
+        session_id, turns, inspector, extra, options = _parse_query_payload(body)
         result = pipeline.run_inspection_query(
-            session_id=str(body.get("session_id", "API-QUERY")),
+            session_id=session_id,
             turns=turns,
             inspector=inspector,
             extra_clauses=extra,
-            candidate_sentences=body.get("candidate_sentences"),
-            query_signal_profile=body.get("query_signal_profile"),
-            top_k=body.get("top_k"),
+            candidate_sentences=options["candidate_sentences"],
+            query_signal_profile=options["query_signal_profile"],
+            top_k=options["top_k"],
+            entry_id=options["entry_id"],
         )
-        return HTTPStatus.OK, result
+        # The HTTP response is the caller-facing receipt boundary: project the
+        # full internal report through the viewer ACL so restricted numbers in
+        # diagnostic lists or echoed candidate sentences are masked.
+        return HTTPStatus.OK, pipeline.caller_view(result, inspector, extra)
+
+    if path == "/api/checklist/issue":
+        session_id, turns, inspector, extra, options = _parse_query_payload(body)
+        receipt = pipeline.issue_checklist_receipt(
+            session_id=session_id,
+            turns=turns,
+            inspector=inspector,
+            extra_clauses=extra,
+            candidate_sentences=options["candidate_sentences"],
+            query_signal_profile=options["query_signal_profile"],
+            top_k=options["top_k"],
+            entry_id=options["entry_id"],
+        )
+        return HTTPStatus.OK, receipt
 
     if path == "/api/editions/publish":
         receipt = pipeline.publish_edition(

@@ -14,6 +14,9 @@ class RevisionNode:
     edition_version: int = 1
     supersedes: tuple[str, ...] = ()
     superseded_by: str | None = None
+    # Classification metadata used to detect cycles that cross clearance tiers / zones.
+    required_tier: str | None = None
+    sea_zone: str | None = None
 
 
 @dataclass(frozen=True)
@@ -23,6 +26,9 @@ class CycleDiagnostic:
     cycle_nodes: tuple[str, ...]
     edge_path: tuple[str, ...]
     reason_code: str = "REVISION_CYCLE_DETECTED"
+    cross_classification: bool = False
+    classification_tiers: tuple[str, ...] = ()
+    cycle_sea_zones: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)

@@ -106,6 +106,12 @@ class SeaAclPrunerService:
                 return False
         return True
 
+    def is_acl_authorized(
+        self, clause: NavaidClauseRecord, inspector: InspectorContext
+    ) -> bool:
+        """Public ACL predicate (zone + clearance tier + station allowlist)."""
+        return self._is_acl_authorized(clause, inspector)
+
     def detect_window_overlaps(
         self, clauses: Sequence[NavaidClauseRecord]
     ) -> tuple[WindowOverlapDiagnostic, ...]:

@@ -29,6 +29,12 @@
     "min_domain_overlap": 0.12,
     "min_sentence_support": 0.22
   },
+  "issuance": {
+    "min_query_lexical_coverage": 0.2,
+    "trace_min_coverage": 0.25,
+    "trace_max_entries": 5,
+    "redact_restricted_identifiers": true
+  },
   "domain_keywords": [
     "灯塔", "航标", "信标", "无线电", "雷达应答器", "racon", "dgps", "ais",
     "差分", "莫尔斯", "摩尔斯", "旋转", "灯笼", "牛眼透镜", "蓄电池", "浮充",

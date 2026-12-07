@@ -11,6 +11,7 @@
 - **规程修订链消环与废止屏蔽 (`navaid_rev_resolver`)**：基于 Tarjan 强连通分量检测修订继承链环路与自引用，强制屏蔽已废止与被替代条文。
 - **多路融合检索 (`beacon_clause_fuser`)**：词法 BM25 与无线电信标工况向量余弦经尺度不变 Reciprocal Rank Fusion (RRF) 融合，并支持 IPS 位置去偏权重。
 - **逐句溯源核验与域外拒答 (`optic_ground_check`)**：逐句绑定有效条文证据锚点，结合温度缩放校准与 Helmholtz 自由能检测拒绝域外提问并阻断作废引用。
+- **权限隔离核对单回执与出单裁决 (`checklist_receipt`)**：对同一问的检修项逐项判定，全部可核实才 `ISSUED` 完整出单；部分有有效依据则 `ISSUED_PARTIAL` 仅保留可核实项并显式标注缺项；无有效依据则 `WITHHOLD` 暂缓出单；回执写明 `procedure_status` 规程状态，并对低权限查看者掩码所有未授权（含高密航警、跨密级环）编号，保证受限编号不露出。
 - **版本仓库与广播失效 (`marine_edition_vault`)**：基于 SQLite WAL `BEGIN IMMEDIATE` 乐观锁实现规程发版、通告作废与版本回切，并通过 `config_hash` 广播失效下游缓存。
 - **防篡改核对单台账 (`beacon_cite_ledger`)**：SHA-256 哈希链审计台账与同目录 `os.replace` 原子 JSON 快照导出。
 - **检索与安全评测探针 (`navaid_rag_eval`)**：计算 Recall@K、MRR、证据绑定率、越权零泄漏率与作废引用率，内置空检索集与零相关文档防除零保护。
@@ -38,7 +39,8 @@ PYTHONPATH=src python3 -m lighthouse_ops_rag.cli serve --host 0.0.0.0 --port 800
 - `POST /api/revisions/resolve`：规程修订链 Tarjan SCC 消环与作废屏蔽
 - `POST /api/rag/retrieve`：BM25 + 工况余弦 RRF 多路融合召回
 - `POST /api/rag/ground`：逐句证据绑定核验与 Helmholtz 自由能域外拒答
-- `POST /api/rag/query`：完整多轮航标检修核对单生成与台账入账
+- `POST /api/rag/query`：完整多轮航标检修核对单生成与台账入账（响应含权限隔离 `receipt`，诊断段按查看者 ACL 脱敏）
+- `POST /api/checklist/issue`：仅返回权限隔离的核对单回执（`ISSUED` / `ISSUED_PARTIAL` / `WITHHOLD` 裁决与规程状态）
 - `POST /api/editions/publish`：乐观锁发布新规程版本并广播失效下游缓存
 - `POST /api/editions/revoke`：作废指定航标通告并触发缓存失效
 - `POST /api/editions/rollback`：回切至指定历史规程版本

@@ -19,6 +19,18 @@
 - 修订图边定义：`doc_id -> supersedes` 以及由 `superseded_by` 推导的替代有向边。
 - 环路诊断：使用迭代式 Tarjan 强连通分量算法识别多节点环与自引用环，标记原因码 `REVISION_CYCLE_DETECTED` 并隔离环内节点及依赖环的下游节点。
 - 屏蔽规则：任何 `REVOKED`、`SUPERSEDED` 或处于全局作废集合中的 `doc_id` 均从 `effective_doc_ids` 中剔除。
+- 跨密级成环：`RevisionNode` 携带 `required_tier` 与 `sea_zone`；当同一 SCC 内出现不同密级偏序时，`CycleDiagnostic.cross_classification=true` 并回填 `classification_tiers`。管线以**全量合并目录**（而非仅 ACL 授权切片）建图，保证跨密级环的受限伙伴节点也被检出并与可见环节点一并隔离。
+- 上游修订关系更新：`run_inspection_query` 将种子语料与 `extra_clauses` 按 `doc_id` 合并（更新记录覆盖同 `doc_id` 种子记录），更新后的 `supersedes/superseded_by/status` 同一次查询即生效，旧版不得进入召回。
+
+### 1.4 权限隔离回执与出单裁决 (`checklist_receipt`)
+- 回执对象 `ChecklistReceipt`（序列化为 `result["receipt"]` / `result["checklist_receipt"]` / `result["checklist"]`，并由 `POST /api/checklist/issue` 直接返回；`POST /api/rag/query` 返回经 `caller_view` 深度脱敏的完整视图）。
+- 出单裁决 `decision`：
+  - `ISSUED`：全部待核项均绑定到授权、生效、未废止/未替代/未成环的有效条文，且默认合成路径下查询词项覆盖 `query_lexical_coverage >= issuance.min_query_lexical_coverage (默认 0.20)`。
+  - `ISSUED_PARTIAL`：至少一个检修项可核实、但存在未 grounding 或缺项/被阻断条目；回执 `items` 仅保留可核实项，`gaps/missing_items` 列明缺项，`complete=false`，并明示“不得作为完整检修指令执行”。
+  - `WITHHOLD`：零可核实项（域外拒答、空授权池、全部条目被修订/成环/权限隔离阻断，或合成清单查询覆盖不足），暂缓出单。
+- 规程状态 `procedure_status`（同时以 `regulation_status` 别名输出，并附中文 `procedure_status_label`）：`PROCEDURE_EFFECTIVE`、`PARTIAL_PROCEDURE_EVIDENCE`、`REVISION_INVALIDATED`、`CYCLE_QUARANTINED`、`ACCESS_ISOLATED`、`RELEVANCE_INSUFFICIENT`、`NO_AUTHORIZED_PROCEDURE`、`OUT_OF_DOMAIN`、`NO_VERIFIABLE_ITEMS`。
+- 回执权限隔离：以查看者 `InspectorContext` 的海区/台站/密级谓词计算 `denied_identifier_count`，对回执内所有字符串中的 `doc_id` 与 `doc_id#clause_id` 形式做边界感知替换为 `[受限编号已隔离]`；`permission_isolation.leak_check_passed` 为序列化后全载荷边界扫描结果。受限编号（如 `SEC-MIL-01`、跨密级环中的高密节点）不得出现在低权限回执或 HTTP 响应体中；管线直接调用返回的内部诊断段保持全保真以供审计。
+- 审计联动：回执裁决与规程状态写入 `beacon_cite_ledger` 条目的 `payload.receipt`，哈希链校验不受影响。
 
 ## 2. 数学公式与数值容限
 
@@ -52,3 +64,11 @@
 | `EMPTY_RETRIEVAL_SET` | `navaid_rag_eval` | 评测样本检索返回集为空 |
 | `NO_RELEVANT_DOCS` | `navaid_rag_eval` | 评测样本标注相关文档集为空 |
 | `NO_CLAIMS_GENERATED` | `navaid_rag_eval` | 评测样本未生成可核验核对句 |
+| `CHECKLIST_ISSUED` | `checklist_receipt` | 全部检修项可核实，回执完整出单 |
+| `CHECKLIST_PARTIAL_WITH_GAPS` | `checklist_receipt` | 仅部分检修项有有效依据，保留可核实项并标记缺项 |
+| `CHECKLIST_WITHHELD_NO_VERIFIABLE_ITEM` | `checklist_receipt` | 无任何可核实检修项，暂缓出单 |
+| `CHECKLIST_WITHHELD_QUERY_COVERAGE` | `checklist_receipt` | 授权证据对所问检修事项词项覆盖不足，暂缓出单 |
+| `CROSS_CLASS_CYCLE_ISOLATED` | `navaid_rev_resolver` / `checklist_receipt` | 跨密级修订环节点一并隔离 |
+| `STALE_REVISION_EXCLUDED` | `checklist_receipt` | 上游修订更新后旧版/作废通告已排除出召回或引用 |
+| `ACL_CLASSIFICATION_ISOLATED` | `sea_acl_pruner` / `checklist_receipt` | 高密/越权航警按密级与海区权限隔离 |
+| `RESTRICTED_REFERENCE_REDACTED` | `checklist_receipt` | 低权限回执中的受限编号已掩码 |

@@ -13,6 +13,7 @@
 | `navaid_rev_resolver` | 规程修订继承链 Tarjan 强连通分量消环与废止/替代通告强制屏蔽 | `POST /api/revisions/resolve` | `src/lighthouse_ops_rag/navaid_rev_resolver/service.py` | `tests/test_navaid_rev_resolver.py` |
 | `beacon_clause_fuser` | 词法 BM25 与工况向量余弦经尺度不变 RRF 融合及 IPS 权重计算 | `POST /api/rag/retrieve` | `src/lighthouse_ops_rag/beacon_clause_fuser/service.py` | `tests/test_beacon_clause_fuser.py` |
 | `optic_ground_check` | 逐句证据锚点绑定核验、作废引用阻断与 Helmholtz 自由能域外拒答 | `POST /api/rag/ground` | `src/lighthouse_ops_rag/optic_ground_check/service.py` | `tests/test_optic_ground_check.py` |
+| `checklist_receipt` | 核对单出单裁决（完整/部分保留/暂缓）、规程状态回执与低权限编号脱敏 | `POST /api/checklist/issue`、`POST /api/rag/query` 内 `receipt` | `src/lighthouse_ops_rag/checklist_receipt/service.py` | `tests/test_checklist_receipt.py` |
 | `marine_edition_vault` | SQLite WAL 乐观锁发版/作废/回切与下游缓存 `config_hash` 广播失效 | `CLI publish` / `POST /api/editions/publish` | `src/lighthouse_ops_rag/marine_edition_vault/service.py` | `tests/test_marine_edition_vault.py` |
 | `beacon_cite_ledger` | SHA-256 哈希链审计台账写入、全链完整性校验与 `os.replace` 原子导出 | `GET /api/ledger/entries` / `POST /api/ledger/export` | `src/lighthouse_ops_rag/beacon_cite_ledger/service.py` | `tests/test_beacon_cite_ledger.py` |
 | `navaid_rag_eval` | Recall@K、MRR、证据绑定率、零泄漏率与空检索集防除零离线评测 | `CLI eval` / `POST /api/eval/run` | `src/lighthouse_ops_rag/navaid_rag_eval/service.py` | `tests/test_navaid_rag_eval.py` |
